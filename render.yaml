@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: riseon-bridge
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bridge.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: BRIDGE_TOKEN
+        sync: false   # Render asks for it; paste the Bridge token from the bot panel
