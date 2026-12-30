@@ -1,0 +1,3 @@
+aiohttp>=3.9
+# pyquotex is installed from GitHub (not on PyPI). Needs Python 3.12+ and git
+pyquotex @ git+https://github.com/cleitonleonel/pyquotex.git@a50a030b425937fec4595b1ff1c226e160c52943
