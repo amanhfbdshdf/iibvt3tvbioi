@@ -11,6 +11,21 @@ import asyncio, hmac, logging, os, time
 from aiohttp import web
 from pyquotex.stable_api import Quotex
 
+HTTP = {"error": ""}  # last page Quotex refused, e.g. "403 Forbidden"
+
+
+def _reason(response):
+    HTTP["error"] = f"{response.status_code} {response.reason}".strip()
+    return HTTP["error"]
+
+
+try:  # pyquotex bug: it reads .reason_phrase, which curl_cffi responses do not have, and hides the real error
+    from curl_cffi.requests import Response
+    if not hasattr(Response, "reason_phrase"):
+        Response.reason_phrase = property(_reason)
+except ImportError:
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 _envf = os.path.join(HERE, ".env")
 if os.path.exists(_envf):  # tiny .env reader (QUOTEX_EMAIL, QUOTEX_PASSWORD, ...)
@@ -51,6 +66,12 @@ async def otp(message: str) -> str:
         S["pin"] = None
 
 
+def failed(why):
+    if HTTP["error"].startswith(("403", "429", "503")):
+        return f"Quotex ne is server ko block kiya ({HTTP['error']}). Password ki galti nahi hai."
+    return f"Login failed: {why}" + (f" (Quotex page: {HTTP['error']})" if HTTP["error"] else "")
+
+
 async def connect_task():
     creds = S["creds"]
     try:
@@ -62,6 +83,7 @@ async def connect_task():
             except Exception:
                 pass
         set_state("connecting", "Quotex se connect ho raha hai...")
+        HTTP["error"] = ""
         c = Quotex(email=creds["email"], password=creds["password"], lang="en",
                    host=creds.get("host") or "quotex.com", on_otp_callback=otp)
         ok, reason = await c.connect()
@@ -72,9 +94,9 @@ async def connect_task():
             S["client"] = c
             set_state("connected", "Connected (demo account)")
         else:
-            set_state("error", f"Login failed: {reason}")
+            set_state("error", failed(reason))
     except Exception as e:
-        set_state("error", f"Login failed: {e}")
+        set_state("error", failed(e))
 
 
 @web.middleware
