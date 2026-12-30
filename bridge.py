@@ -16,6 +16,11 @@ HTTP = {"error": ""}  # last page Quotex refused, e.g. "403 Forbidden"
 
 def _reason(response):
     HTTP["error"] = f"{response.status_code} {response.reason}".strip()
+    try:  # tells apart a Cloudflare challenge from a plain refusal by the site
+        h = response.headers
+        HTTP["detail"] = f"server={h.get('server')} cf-mitigated={h.get('cf-mitigated')} cf-ray={h.get('cf-ray')}"
+    except Exception:
+        HTTP["detail"] = ""
     return HTTP["error"]
 
 
@@ -66,37 +71,100 @@ async def otp(message: str) -> str:
         S["pin"] = None
 
 
-def failed(why):
-    if HTTP["error"].startswith(("403", "429", "503")):
-        return f"Quotex ne is server ko block kiya ({HTTP['error']}). Password ki galti nahi hai."
-    return f"Login failed: {why}" + (f" (Quotex page: {HTTP['error']})" if HTTP["error"] else "")
+# Automatic reconnect: waits longer after each failure, and never retries a refusal or a wrong password.
+NO_AUTO = ("blocked", "rate_limited", "auth")
+RETRY = {"kind": "", "fails": 0, "next": 0.0}
+
+
+def classify(why):
+    code, text = HTTP["error"][:3], str(why).lower()
+    if code == "403":
+        return "blocked", f"Quotex ne is server ki request mana ki ({HTTP['error']}). Login page hi nahi khula, isliye ye password ki galti nahi lagti."
+    if code == "429":
+        return "rate_limited", "Bahut zyada requests (429). Kam se kam 15 minute rukein."
+    if code.startswith("5"):
+        return "server", f"Quotex server error ({HTTP['error']})."
+    if "resolve" in text or "getaddrinfo" in text:
+        return "dns", f"DNS error: {why}"
+    if "ssl" in text or "certificate" in text or "tls" in text:
+        return "tls", f"TLS error: {why}"
+    if isinstance(why, asyncio.TimeoutError) or "timed out" in text or "timeout" in text:
+        return "timeout", "Network timeout."
+    if "rejected" in text:
+        return "session", "Session expire ya reject ho gaya."
+    if "password" in text or "credential" in text or "invalid email" in text:
+        return "auth", f"Quotex ne login reject kiya: {why}"
+    return "unknown", f"Login failed: {why}"
+
+
+def note_failure(why):
+    kind, message = classify(why)
+    RETRY["kind"], RETRY["fails"] = kind, RETRY["fails"] + 1
+    RETRY["next"] = time.monotonic() + min(30 * 2 ** (RETRY["fails"] - 1), 1800)
+    log.error("connect_failed kind=%s attempt=%s http=%r %s reason=%r", kind, RETRY["fails"], HTTP["error"],
+              HTTP.get("detail", ""), str(why)[:200])
+    set_state("error", message)
+
+
+async def close_client():
+    c, S["client"] = S["client"], None
+    if c:
+        try:
+            await asyncio.wait_for(c.close(), 10)
+        except Exception as e:
+            log.warning("close_failed %s", e)
 
 
 async def connect_task():
     creds = S["creds"]
+    c = None
     try:
-        old = S["client"]
-        S["client"] = None
-        if old:
-            try:
-                await old.close()
-            except Exception:
-                pass
+        await close_client()
         set_state("connecting", "Quotex se connect ho raha hai...")
-        HTTP["error"] = ""
+        HTTP["error"] = HTTP["detail"] = ""
         c = Quotex(email=creds["email"], password=creds["password"], lang="en",
                    host=creds.get("host") or "quotex.com", on_otp_callback=otp)
-        ok, reason = await c.connect()
+        ok, reason = await asyncio.wait_for(c.connect(), 360)  # leaves 5 minutes for the PIN
         if not ok and "rejected" in str(reason).lower():
             # The saved session had expired. The library has now dropped it, so this try does a fresh login.
-            ok, reason = await c.connect()
+            ok, reason = await asyncio.wait_for(c.connect(), 360)
         if ok:
-            S["client"] = c
+            S["client"], c = c, None
+            RETRY.update(kind="", fails=0, next=0.0)
+            log.info("connected")
             set_state("connected", "Connected (demo account)")
         else:
-            set_state("error", failed(reason))
+            note_failure(reason)
     except Exception as e:
-        set_state("error", failed(e))
+        note_failure(e)
+    finally:
+        if c is not None:  # failed or cancelled attempt: free its connection
+            try:
+                await asyncio.wait_for(c.close(), 10)
+            except Exception:
+                pass
+
+
+def busy():
+    return S["task"] is not None and not S["task"].done()
+
+
+async def monitor():
+    """Notices a dropped connection and reconnects, within the limits above."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if S["creds"]:
+                await reconnect_if_needed()
+        except Exception as e:
+            log.warning("monitor %s", e)
+
+
+async def on_cleanup(_):
+    for name in ("monitor_task", "clock_task", "task"):
+        if S.get(name):
+            S[name].cancel()
+    await close_client()
 
 
 @web.middleware
@@ -117,8 +185,14 @@ async def login(request):
     host = str(b.get("host", "quotex.com")).strip() or "quotex.com"
     if not email or not password:
         return web.json_response({"error": "email and password required"}, status=400)
-    if S["task"] and not S["task"].done():
+    new = {"email": email, "password": password, "host": host}
+    if RETRY["kind"] in NO_AUTO and new == S["creds"] and time.monotonic() < RETRY["next"]:
+        return web.json_response({"ok": True})  # same details, just refused: status keeps showing why
+    if busy():
+        if new == S["creds"]:
+            return web.json_response({"ok": True})  # already connecting; a second attempt only adds load
         S["task"].cancel()
+    RETRY.update(kind="", fails=0, next=0.0)
     S["creds"] = {"email": email, "password": password, "host": host}
     S["task"] = asyncio.create_task(connect_task())
     return web.json_response({"ok": True})
@@ -153,7 +227,7 @@ async def status(_):
             live = await c.check_connect()
         except Exception:
             live = False
-    return web.json_response({"state": S["state"], "message": S["message"], "live": live})
+    return web.json_response({"state": S["state"], "message": S["message"], "live": live, "error_kind": RETRY["kind"]})
 
 
 async def reconnect_if_needed():
@@ -166,7 +240,7 @@ async def reconnect_if_needed():
             ok = False
     if ok:
         return True
-    if S["creds"] and S["state"] not in ("connecting", "pin_required"):
+    if S["creds"] and not busy() and RETRY["kind"] not in NO_AUTO and time.monotonic() >= RETRY["next"]:
         S["task"] = asyncio.create_task(connect_task())
     return False
 
@@ -336,6 +410,7 @@ async def assets(_):
 
 
 async def on_start(_):
+    S["monitor_task"] = asyncio.create_task(monitor())
     S["clock_task"] = asyncio.create_task(watch_clock())
     if LOCAL_LOGIN:
         S["local"] = True
@@ -352,6 +427,7 @@ def main():
         open(_tf, "w").write(TOKEN)
     app = web.Application(middlewares=[auth])
     app.on_startup.append(on_start)
+    app.on_cleanup.append(on_cleanup)
     app.add_routes([web.post("/login", login), web.post("/pin", pin), web.post("/logout", logout),
                     web.get("/status", status), web.get("/v1/candles", candles), web.get("/v1/price", price), web.get("/assets", assets)])
     web.run_app(app, host=HOST, port=PORT, print=None)
