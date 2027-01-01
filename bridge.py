@@ -413,7 +413,7 @@ async def on_start(_):
     S["monitor_task"] = asyncio.create_task(monitor())
     S["clock_task"] = asyncio.create_task(watch_clock())
     if LOCAL_LOGIN:
-        S["local"] = True
+        S["local"] = not ON_RENDER  # Render has no terminal: the PIN must come from the panel
         S["creds"] = {"email": os.environ["QUOTEX_EMAIL"].strip(), "password": os.environ["QUOTEX_PASSWORD"],
                       "host": os.getenv("QUOTEX_HOST", "quotex.com").strip() or "quotex.com"}
         S["task"] = asyncio.create_task(connect_task())
